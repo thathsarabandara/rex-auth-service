@@ -75,7 +75,7 @@ def send_email(
             method="POST"
         )
 
-        with urllib.request.urlopen(req, timeout=10) as response:
+        with urllib.request.urlopen(req, timeout=30) as response:
             status_code = response.getcode()
             response_body = response.read().decode("utf-8")
             current_app.logger.info(f"[EMAIL] Centralized engine responded with status {status_code}: {response_body}")

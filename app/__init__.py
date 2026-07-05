@@ -54,8 +54,17 @@ def create_app(config_overrides=None) -> Flask:
         methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"]
     )
 
+    from app.routes.profile import profile_bp
+
     app.register_blueprint(auth_bp)
     app.register_blueprint(health_bp)
+    app.register_blueprint(profile_bp)
+
+    import os
+    if os.getenv("ENV") == "dev" or os.getenv("NODE_ENV") == "development":
+        @app.before_request
+        def log_request_info():
+            app.logger.info(f"API Call: {request.method} {request.url}")
 
     # Initialize database tables on startup
     with app.app_context():

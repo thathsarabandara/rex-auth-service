@@ -5,19 +5,12 @@ from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import get_jwt, get_jwt_identity, jwt_required
 
 from app.extensions import db
-from app.models import (
-    AuthSession,
-    LoginAttempt,
-    OtpPurpose,
-    OtpSession,
-    PasswordChangeHistory,
-    PasswordChangeReason,
-    PasswordResetToken,
-    User,
-    UserStatus,
-    ensure_aware,
-    utcnow,
-)
+from app.models.base import utcnow, ensure_aware
+from app.models.enums import UserStatus, OtpPurpose, PasswordChangeReason
+from app.models.user import User
+from app.models.session import AuthSession, OtpSession
+from app.models.security import LoginAttempt, PasswordChangeHistory, PasswordResetToken
+
 from app.security import (
     generate_numeric_otp,
     generate_token,
@@ -29,7 +22,6 @@ from app.services.email_service import send_email
 from app.services.token_service import issue_tokens
 from app.utils.request_handlers import get_request_data
 from app.utils.responses import error_response
-from app.utils.tenantidGeneratory import get_or_create_tenant
 import random
 import re
 import string
@@ -110,15 +102,12 @@ def register_initiate():
     while User.query.filter_by(username=username).first():
         username = f"{base_username}{random.randint(1000, 9999)}"
 
-    tenant_id = get_or_create_tenant(email, username)
-
     existing = User.query.filter_by(email=email).first()
     if existing:
         return error_response("Email already registered", 409)
 
     hashed_password = hash_password(password)
     user = User(
-        tenant_id=tenant_id,
         username=username,
         email=email,
         password_hash=hashed_password,
@@ -218,8 +207,8 @@ def register_verify():
 
     try:
         access_token, refresh_token = issue_tokens(
-            user,
-            tenant_id=user.tenant_id,
+            user.id,
+            user.email,
             device_info=request.headers.get("User-Agent"),
             ip_address=request.remote_addr,
         )
@@ -247,7 +236,6 @@ def register_verify():
 
     response = jsonify(
         {
-            "tenant_id": user.tenant_id,
             "access_token": access_token,
             "refresh_token": refresh_token,
             "expires_in": int(
@@ -372,9 +360,8 @@ def login():
 
     user = User.query.filter_by(email=email).first()
     if not user or not verify_password(password, user.password_hash):
-        tenant_id = user.tenant_id if user else None
         attempt = attempt or LoginAttempt(
-            email=email, tenant_id=tenant_id, attempt_count=0
+            email=email, attempt_count=0
         )
         attempt.attempt_count += 1
         attempt.last_attempt_at = now
@@ -414,8 +401,8 @@ def login():
     db.session.commit()
 
     access_token, refresh_token = issue_tokens(
-        user,
-        tenant_id=user.tenant_id,
+        user.id,
+        user.email,
         device_info=request.headers.get("User-Agent"),
         ip_address=request.remote_addr,
     )
@@ -424,7 +411,6 @@ def login():
         {
             "access_token": access_token,
             "refresh_token": refresh_token,
-            "tenant_id": user.tenant_id,
             "expires_in": int(
                 current_app.config["JWT_ACCESS_TOKEN_EXPIRES"].total_seconds()
             ),
@@ -463,8 +449,8 @@ def refresh_token():
 
     user = User.query.get(user_id)
     access_token, refresh_token = issue_tokens(
-        user,
-        tenant_id=session.tenant_id,
+        user.id,
+        user.email,
         device_info=request.headers.get("User-Agent"),
         ip_address=request.remote_addr,
     )
@@ -473,7 +459,6 @@ def refresh_token():
         {
             "access_token": access_token,
             "refresh_token": refresh_token,
-            "tenant_id": session.tenant_id,
             "expires_in": int(
                 current_app.config["JWT_ACCESS_TOKEN_EXPIRES"].total_seconds()
             ),
@@ -518,7 +503,6 @@ def validate_token():
                 "user_id": str(user_id),
                 "email": user.email,
                 "username": user.username,
-                "tenant_id": jwt_data.get("tenant_id"),
                 "is_expired": False,
                 "refreshed": False,
             }
@@ -560,8 +544,8 @@ def validate_token():
                 return error_response("User not found", 404)
 
             new_access_token, new_refresh_token = issue_tokens(
-                user,
-                tenant_id=session.tenant_id,
+                user.id,
+                user.email,
                 device_info=request.headers.get("User-Agent"),
                 ip_address=request.remote_addr,
             )
@@ -572,7 +556,6 @@ def validate_token():
                     "user_id": str(user_id),
                     "email": user.email,
                     "username": user.username,
-                    "tenant_id": session.tenant_id,
                     "access_token": new_access_token,
                     "refresh_token": new_refresh_token,
                     "is_expired": True,
@@ -597,7 +580,7 @@ def validate_token():
             return error_response("Refresh token is also invalid or expired", 401)
 
 
-@auth_bp.route("/password/forgot", methods=["POST"])
+@auth_bp.route("/forgot-password", methods=["POST"])
 @_rate_limit("5 per minute")
 def forgot_password():
     payload = get_request_data()
@@ -618,7 +601,6 @@ def forgot_password():
     user = User.query.filter_by(email=email).first()
     reset_record = PasswordResetToken(
         email=email,
-        tenant_id=user.tenant_id if user else None,
         user_id=user.id if user else None,
         token_hash=reset_token_hash,
         expires_at=expires_at,
@@ -642,7 +624,7 @@ def forgot_password():
     return jsonify({"message": "Password reset email sent"})
 
 
-@auth_bp.route("/password/reset/validate", methods=["GET"])
+@auth_bp.route("/validate-reset-token", methods=["GET"])
 @_rate_limit("10 per minute")
 def validate_reset_token():
     """Validate password reset token before allowing password change."""
@@ -686,7 +668,7 @@ def validate_reset_token():
     )
 
 
-@auth_bp.route("/password/reset", methods=["POST"])
+@auth_bp.route("/reset-password", methods=["POST"])
 @_rate_limit("5 per minute")
 def reset_password():
     payload = get_request_data()

@@ -1,5 +1,6 @@
+from datetime import datetime, timezone
 from flask import current_app
-from flask_jwt_extended import create_access_token, create_refresh_token
+from flask_jwt_extended import create_access_token, create_refresh_token, decode_token
 
 from app.extensions import db
 from app.models import AuthSession, utcnow
@@ -7,42 +8,38 @@ from app.security import hash_token
 
 
 def issue_tokens(
-    user,
-    tenant_id: int,
-    scopes=None,
-    roles=None,
-    device_info=None,
-    ip_address=None,
-):
-    scopes = scopes or ["robot:read", "robot:write"]
-    roles = roles or ["user"]
-
+    user_id: int,
+    email: str,
+    device_info: str = None,
+    ip_address: str = None,
+) -> dict:
+    """Issue a new pair of access and refresh tokens."""
     additional_claims = {
-        "tenant_id": tenant_id,
-        "roles": roles,
-        "scopes": scopes,
+        "email": email,
     }
-    identity = str(user.id)
+
     access_token = create_access_token(
-        identity=identity, additional_claims=additional_claims
+        identity=str(user_id), additional_claims=additional_claims
     )
     refresh_token = create_refresh_token(
-        identity=identity, additional_claims=additional_claims
+        identity=str(user_id), additional_claims=additional_claims
     )
+
+    decoded_refresh = decode_token(refresh_token)
+    refresh_jti = decoded_refresh["jti"]
+    expires_at = datetime.fromtimestamp(decoded_refresh["exp"], tz=timezone.utc)
 
     secret = current_app.config.get("JWT_SECRET_KEY", "dev-jwt-secret")
     access_token_hash = hash_token(access_token, secret)
     refresh_token_hash = hash_token(refresh_token, secret)
 
-    expires_at = utcnow() + current_app.config["JWT_REFRESH_TOKEN_EXPIRES"]
+    # Store the refresh token details in AuthSession
     session = AuthSession(
-        user_id=user.id,
-        tenant_id=tenant_id,
+        user_id=user_id,
         access_token=access_token_hash,
         refresh_token=refresh_token_hash,
-        refresh_token_jti=_get_jti(refresh_token),
+        refresh_token_jti=refresh_jti,
         expires_at=expires_at,
-        revoked=False,
         device_info=device_info,
         ip_address=ip_address,
     )
@@ -65,7 +62,5 @@ def revoke_all_sessions(user_id: int):
 
 
 def _get_jti(token: str) -> str:
-    from flask_jwt_extended.utils import decode_token
-
     decoded = decode_token(token)
     return decoded.get("jti")
