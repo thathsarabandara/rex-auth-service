@@ -19,6 +19,7 @@ from app.security import (
     verify_password,
 )
 from app.services.email_service import send_email
+from app.services.event_service import publish_event
 from app.services.token_service import issue_tokens
 from app.utils.request_handlers import get_request_data
 from app.utils.responses import error_response
@@ -204,6 +205,8 @@ def register_verify():
     otp_session.is_used = True
     db.session.commit()
     current_app.logger.info(f"User {user.id} - {user.email} verified their email")
+    publish_event(user.id, "USER_REGISTERED")
+    publish_event(user.id, "EMAIL_VERIFIED")
 
     try:
         access_token, refresh_token = issue_tokens(
@@ -424,9 +427,45 @@ def login():
         refresh_token,
         int(current_app.config["JWT_ACCESS_TOKEN_EXPIRES"].total_seconds()),
     )
+        publish_event(user.id, "USER_LOGGED_IN")
 
     return response
 
+
+@auth_bp.route("/logout", methods=["POST"])
+@jwt_required()
+@_rate_limit("5 per minute")
+def logout():
+    """Log out the current session."""
+    access_token = request.cookies.get("access_token") or request.headers.get("Authorization", "").replace("Bearer ", "")
+    if not access_token:
+        return error_response("No access token provided", 401)
+    session = AuthSession.query.filter_by(access_token=access_token, revoked=False).first()
+    if session:
+        session.revoked = True
+        db.session.commit()
+    response = jsonify({"message": "Logged out"})
+    response.delete_cookie("access_token")
+    response.delete_cookie("refresh_token")
+    user_id = get_jwt_identity()
+    publish_event(user_id, "USER_LOGGED_OUT")
+    return response
+
+@auth_bp.route("/logout/all", methods=["POST"])
+@jwt_required()
+@_rate_limit("5 per minute")
+def logout_all():
+    """Log out all sessions for the user."""
+    user_id = get_jwt_identity()
+    sessions = AuthSession.query.filter_by(user_id=user_id, revoked=False).all()
+    for s in sessions:
+        s.revoked = True
+    db.session.commit()
+    response = jsonify({"message": "All sessions logged out"})
+    response.delete_cookie("access_token")
+    response.delete_cookie("refresh_token")
+    publish_event(user_id, "USER_LOGGED_OUT")
+    return response
 
 @auth_bp.route("/token/refresh", methods=["POST"])
 @jwt_required(refresh=True)
@@ -704,6 +743,7 @@ def reset_password():
     )
     db.session.add(history)
     db.session.commit()
+        publish_event(user.id, "PASSWORD_RESET")
 
     send_email(
         to_email=user.email,
