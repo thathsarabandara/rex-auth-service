@@ -1,12 +1,12 @@
 version: "3.9"
 
 services:
-  rex-auth-server:
+  rex-auth-service:
     build: .
     env_file:
       - .env
     ports:
-      - "9001:9001"
+      - "8000:8000"
     networks:
       - rex_shared_network
 
