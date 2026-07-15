@@ -1,28 +1,43 @@
-from app.extensions import db
-from .base import utcnow
-from .enums import UserStatus
+import uuid
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
-class User(db.Model):
+from sqlalchemy import Boolean, DateTime, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.config.database import Base
+
+if TYPE_CHECKING:
+    from app.models.user_profile import UserProfile
+
+
+def utc_now_naive():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+class User(Base):
     __tablename__ = "users"
 
-    id = db.Column(db.Integer, primary_key=True)
-    username = db.Column(db.String(80), nullable=False)
-    email = db.Column(db.String(255), nullable=False)
-    password_hash = db.Column(db.String(255), nullable=False)
-    first_name = db.Column(db.String(100))
-    last_name = db.Column(db.String(100))
-    phone_number = db.Column(db.String(20))
-    email_verified = db.Column(db.Boolean, default=False, nullable=False)
-    status = db.Column(
-        db.Enum(UserStatus),
-        default=UserStatus.ACTIVE,
-        nullable=False,
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    username: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    
+    # PENDING_VERIFICATION, ACTIVE, TEMPORARILY_LOCKED, DISABLED, DELETED
+    status: Mapped[str] = mapped_column(String(50), default="PENDING_VERIFICATION", nullable=False)
+    
+    failed_login_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    lockout_stage: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, 
+        default=utc_now_naive, 
+        onupdate=utc_now_naive, 
+        nullable=False
     )
-    created_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
-    last_login_at = db.Column(db.DateTime(timezone=True))
-    profile_picture_data = db.Column(db.Text(length=16777215)) # MEDIUMTEXT to support base64
 
-    __table_args__ = (
-        db.UniqueConstraint("email", name="uq_user_email"),
-        db.UniqueConstraint("username", name="uq_user_username"),
-    )
+    # Relationships
+    profile: Mapped["UserProfile"] = relationship("UserProfile", back_populates="user", uselist=False, cascade="all, delete-orphan")
