@@ -1,84 +1,91 @@
-import os
-import tempfile
-from collections import namedtuple
+from unittest.mock import patch
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from app import create_app
-from app.extensions import db
-from app.models import Tenant, User, UserStatus
+from app.config.database import get_db
+from app.main import app
+from app.models import Base
+from app.services.kafka_service import KafkaService
+from app.services.storage_service import StorageService
 
-# Simple named tuples to hold data without being tied to SQLAlchemy session
-UserData = namedtuple("UserData", ["id", "email", "username"])
-TenantData = namedtuple("TenantData", ["id", "name"])
+# 1. Database Mock Configuration (using SQLite in-memory)
+SQLALCHEMY_DATABASE_URL = "sqlite:///:memory:"
 
+engine = create_engine(
+    SQLALCHEMY_DATABASE_URL,
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool
+)
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-@pytest.fixture
-def app():
-    db_fd, db_path = tempfile.mkstemp()
+# 2. Redis Mock Configuration
+class MockRedis:
+    def __init__(self):
+        pass
+    def zremrangebyscore(self, *args, **kwargs):
+        return 0
+    def zcard(self, *args, **kwargs):
+        return 0
+    def zadd(self, *args, **kwargs):
+        return 0
+    def expire(self, *args, **kwargs):
+        return True
+    def ping(self):
+        return True
+    def pipeline(self):
+        return self
+    def execute(self):
+        # return dummy values matching rate_limit.py's execute() destructured values:
+        # _, count, _, _ = pipe.execute()
+        return (None, 0, None, None)
+    def close(self):
+        pass
 
-    # Create app with test configuration
-    app = create_app(
-        config_overrides={
-            "TESTING": True,
-            "SQLALCHEMY_DATABASE_URI": f"sqlite:///{db_path}",
-            "RATE_LIMIT_ENABLED": False,
-            "SECRET_KEY": "4d666089fc013268197ab370ad619b96",
-            "JWT_SECRET_KEY": "FvweS0L9ZVafXVuuKz6kK8ZRv1WuyaxV5BMVHamQg58H03NsmS90KuEvhMxQUvnXAUbrHTrHtIuYgeeu8D46sF",
-        }
-    )
+@pytest.fixture(autouse=True)
+def mock_redis():
+    """Mock Redis client globally for all tests."""
+    with patch("app.config.redis.redis_client", MockRedis()), \
+         patch("app.config.redis.get_redis_client", return_value=MockRedis()):
+        yield
 
-    with app.app_context():
-        db.create_all()
-        yield app
-        db.session.remove()
-        db.drop_all()
+@pytest.fixture(autouse=True)
+def mock_kafka():
+    """Mock KafkaService globally to prevent connections to the network."""
+    with patch.object(KafkaService, "publish_event", return_value=True) as mock:
+        yield mock
 
-    os.close(db_fd)
-    os.unlink(db_path)
+@pytest.fixture(autouse=True)
+def mock_storage():
+    """Mock StorageService globally to avoid hitting MinIO."""
+    with patch.object(StorageService, "upload_file", return_value="https://storage.example/avatar.webp") as mock_upload, \
+         patch.object(StorageService, "delete_file", return_value=None) as mock_delete:
+        yield mock_upload, mock_delete
 
+@pytest.fixture(scope="function")
+def db():
+    """Create a fresh in-memory database for a test function."""
+    Base.metadata.create_all(bind=engine)
+    session = TestingSessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+        Base.metadata.drop_all(bind=engine)
 
-@pytest.fixture
-def client(app):
-    return app.test_client()
-
-
-@pytest.fixture
-def runner(app):
-    return app.test_cli_runner()
-
-
-@pytest.fixture
-def default_tenant(app):
-    with app.app_context():
-        tenant = Tenant(name="default")
-        db.session.add(tenant)
-        db.session.commit()
-        tenant_id = tenant.id
-        tenant_name = tenant.name
-
-    # Return a simple data structure that doesn't require an active session
-    return TenantData(id=tenant_id, name=tenant_name)
-
-
-@pytest.fixture
-def default_user(app, default_tenant):
-    with app.app_context():
-        from app.security import hash_password
-
-        user = User(
-            tenant_id=default_tenant.id,
-            username="testuser",
-            email="test@example.com",
-            password_hash=hash_password("StrongPass1"),
-            email_verified=True,
-            status=UserStatus.ACTIVE,
-        )
-        db.session.add(user)
-        db.session.commit()
-        user_id = user.id
-        user_email = user.email
-        user_username = user.username
-
-    # Return a simple data structure that doesn't require an active session
-    return UserData(id=user_id, email=user_email, username=user_username)
+@pytest.fixture(scope="function")
+def client(db):
+    """Create a TestClient with overridden get_db dependency pointing to our test database."""
+    def override_get_db():
+        try:
+            yield db
+        finally:
+            pass
+            
+    app.dependency_overrides[get_db] = override_get_db
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()
