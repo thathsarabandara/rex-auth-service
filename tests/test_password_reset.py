@@ -1,113 +1,134 @@
-from datetime import timedelta
-
-from app.extensions import db
-from app.models import PasswordResetToken, utcnow
-from app.security import generate_token, hash_token
-
-
-class TestForgotPassword:
-    def test_forgot_password_success(self, client, default_tenant, default_user, app):
-        with app.app_context():
-            response = client.post(
-                "/auth/password/forgot",
-                json={"email": default_user.email},
-            )
-            assert response.status_code == 200
-            data = response.get_json()
-            assert data["message"] == "Password reset email sent"
-
-    def test_forgot_password_invalid_email(self, client, default_tenant):
-        response = client.post(
-            "/auth/password/forgot",
-            json={"email": "invalid-email"},
-        )
-        assert response.status_code == 400
-        assert "Invalid email" in response.get_json()["message"]
-
-    def test_forgot_password_missing_fields(self, client):
-        response = client.post("/auth/password/forgot", json={})
-        assert response.status_code == 400
-        assert "Missing required fields" in response.get_json()["message"]
+from app.models.password_change import PasswordChangeHistory
+from app.models.password_reset import PasswordResetToken
+from app.models.session import AuthSession
+from app.models.user import User
+from app.utils.passwords import hash_password, verify_password
 
 
-class TestResetPassword:
-    def test_reset_password_success(self, client, default_tenant, default_user, app):
-        with app.app_context():
-            secret = app.config.get("SECRET_KEY")
-            reset_token = generate_token()
-            reset_token_hash = hash_token(reset_token, secret)
+def test_forgot_password_success(client, db):
+    user = User(
+        username="thathsara",
+        email="user@example.com",
+        password_hash=hash_password("StrongPassword@123"),
+        status="ACTIVE",
+        email_verified=True
+    )
+    db.add(user)
+    db.commit()
 
-            record = PasswordResetToken(
-                email=default_user.email,
-                tenant_id=default_tenant.id,
-                user_id=default_user.id,
-                token_hash=reset_token_hash,
-                expires_at=utcnow() + timedelta(minutes=20),
-            )
-            db.session.add(record)
-            db.session.commit()
+    payload = {"email": "user@example.com"}
+    response = client.post("/api/v1/password/forgot", json=payload)
+    assert response.status_code == 200
+    assert response.json()["message"] == "If the account exists, a password reset link has been requested"
 
-        response = client.post(
-            "/auth/password/reset",
-            json={"reset_token": reset_token, "new_password": "NewStrongPass2"},
-        )
-        assert response.status_code == 200
-        data = response.get_json()
-        assert data["message"] == "Password updated"
+    # Verify reset token exists in DB
+    reset_token = db.query(PasswordResetToken).filter(PasswordResetToken.user_id == user.id).first()
+    assert reset_token is not None
+    assert reset_token.used_at is None
 
-    def test_reset_password_weak_password(
-        self, client, default_tenant, default_user, app
-    ):
-        with app.app_context():
-            secret = app.config.get("SECRET_KEY")
-            reset_token = generate_token()
-            reset_token_hash = hash_token(reset_token, secret)
+def test_validate_reset_token(client, db):
+    user = User(
+        username="thathsara",
+        email="user@example.com",
+        password_hash=hash_password("StrongPassword@123"),
+        status="ACTIVE",
+        email_verified=True
+    )
+    db.add(user)
+    db.commit()
 
-            record = PasswordResetToken(
-                email=default_user.email,
-                tenant_id=default_tenant.id,
-                user_id=default_user.id,
-                token_hash=reset_token_hash,
-                expires_at=utcnow() + timedelta(minutes=20),
-            )
-            db.session.add(record)
-            db.session.commit()
+    # Generate token
+    client.post("/api/v1/password/forgot", json={"email": "user@example.com"})
+    
+    from app.models.outbox_event import KafkaOutboxEvent
+    event = db.query(KafkaOutboxEvent).filter(KafkaOutboxEvent.topic == "rex.notification.auth.password-reset.requested.v1").first()
+    raw_token = event.payload["token"]
 
-        response = client.post(
-            "/auth/password/reset",
-            json={"reset_token": reset_token, "new_password": "weak"},
-        )
-        assert response.status_code == 400
-        assert "Weak password" in response.get_json()["message"]
+    # Validate
+    val_payload = {"reset_token": raw_token}
+    response = client.post("/api/v1/password/reset-token/validate", json=val_payload)
+    assert response.status_code == 200
+    assert response.json()["valid"] is True
+    assert response.json()["expires_in"] > 0
 
-    def test_reset_password_expired_token(
-        self, client, default_tenant, default_user, app
-    ):
-        with app.app_context():
-            secret = app.config.get("SECRET_KEY")
-            reset_token = generate_token()
-            reset_token_hash = hash_token(reset_token, secret)
+def test_reset_password_success(client, db):
+    user = User(
+        username="thathsara",
+        email="user@example.com",
+        password_hash=hash_password("StrongPassword@123"),
+        status="ACTIVE",
+        email_verified=True
+    )
+    db.add(user)
+    db.commit()
 
-            record = PasswordResetToken(
-                email=default_user.email,
-                tenant_id=default_tenant.id,
-                user_id=default_user.id,
-                token_hash=reset_token_hash,
-                expires_at=utcnow() - timedelta(minutes=1),
-            )
-            db.session.add(record)
-            db.session.commit()
+    # Log user in to create a session
+    login_res = client.post("/api/v1/auth/login", json={"email": "user@example.com", "password": "StrongPassword@123"}).json()
+    login_res["refresh_token"]
 
-        response = client.post(
-            "/auth/password/reset",
-            json={"reset_token": reset_token, "new_password": "NewStrongPass2"},
-        )
-        assert response.status_code == 400
-        assert "expired" in response.get_json()["message"]
+    # Get reset token
+    client.post("/api/v1/password/forgot", json={"email": "user@example.com"})
+    from app.models.outbox_event import KafkaOutboxEvent
+    event = db.query(KafkaOutboxEvent).filter(KafkaOutboxEvent.topic == "rex.notification.auth.password-reset.requested.v1").first()
+    raw_token = event.payload["token"]
 
-    def test_reset_password_invalid_token(self, client):
-        response = client.post(
-            "/auth/password/reset",
-            json={"reset_token": "invalid_token_xyz", "new_password": "NewStrongPass2"},
-        )
-        assert response.status_code == 400
+    # Reset
+    reset_payload = {
+        "reset_token": raw_token,
+        "new_password": "NewStrongPassword@456",
+        "confirm_password": "NewStrongPassword@456"
+    }
+    response = client.post("/api/v1/password/reset", json=reset_payload)
+    assert response.status_code == 200
+    assert response.json()["message"] == "Password has been reset successfully"
+
+    # Verify password hash updated
+    db.refresh(user)
+    assert verify_password(user.password_hash, "NewStrongPassword@456") is True
+
+    # Verify reset token is used
+    token_obj = db.query(PasswordResetToken).first()
+    assert token_obj.used_at is not None
+
+    # Verify all user sessions are revoked
+    sessions = db.query(AuthSession).filter(AuthSession.user_id == user.id).all()
+    for s in sessions:
+        assert s.revoked_at is not None
+
+    # Verify password change history recorded
+    history = db.query(PasswordChangeHistory).filter(PasswordChangeHistory.user_id == user.id).first()
+    assert history.change_reason == "FORGOT_PASSWORD_RESET"
+
+def test_change_password_success(client, db):
+    user = User(
+        username="thathsara",
+        email="user@example.com",
+        password_hash=hash_password("StrongPassword@123"),
+        status="ACTIVE",
+        email_verified=True
+    )
+    db.add(user)
+    db.commit()
+
+    # Log in
+    login_res = client.post("/api/v1/auth/login", json={"email": "user@example.com", "password": "StrongPassword@123"}).json()
+    access_token = login_res["access_token"]
+
+    # Change password
+    headers = {"Authorization": f"Bearer {access_token}"}
+    payload = {
+        "current_password": "StrongPassword@123",
+        "new_password": "NewStrongPassword@456",
+        "confirm_password": "NewStrongPassword@456"
+    }
+    response = client.post("/api/v1/password/change", json=payload, headers=headers)
+    assert response.status_code == 200
+    assert response.json()["message"] == "Password changed successfully"
+
+    # Verify database
+    db.refresh(user)
+    assert verify_password(user.password_hash, "NewStrongPassword@456") is True
+
+    history = db.query(PasswordChangeHistory).filter(PasswordChangeHistory.user_id == user.id).all()
+    reasons = {h.change_reason for h in history}
+    assert "AUTHENTICATED_CHANGE" in reasons
