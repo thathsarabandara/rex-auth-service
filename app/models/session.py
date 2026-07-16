@@ -1,31 +1,27 @@
-from app.extensions import db
-from .base import utcnow
-from .enums import OtpPurpose
+import uuid
+from datetime import datetime
 
-class OtpSession(db.Model):
-    __tablename__ = "otp_sessions"
+from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy.orm import Mapped, mapped_column
 
-    id = db.Column(db.Integer, primary_key=True)
-    email = db.Column(db.String(255), nullable=False)
-    otp_hash = db.Column(db.String(255), nullable=False)
-    temp_token = db.Column(db.String(255), nullable=False)
-    expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
-    sent_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
-    is_used = db.Column(db.Boolean, default=False, nullable=False)
-    attempts = db.Column(db.Integer, default=0, nullable=False)
-    purpose = db.Column(db.Enum(OtpPurpose), nullable=False)
+from app.config.database import Base
+from app.models.user import utc_now_naive
 
 
-class AuthSession(db.Model):
+class AuthSession(Base):
     __tablename__ = "auth_sessions"
 
-    id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
-    access_token = db.Column(db.String(255), nullable=False)
-    refresh_token = db.Column(db.String(255), nullable=False)
-    refresh_token_jti = db.Column(db.String(64), nullable=False)
-    created_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
-    expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
-    revoked = db.Column(db.Boolean, default=False, nullable=False)
-    device_info = db.Column(db.String(255))
-    ip_address = db.Column(db.String(64))
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    refresh_token_hash: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    device_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive, nullable=False)
+    last_activity_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now_naive, nullable=False)
+    access_expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    refresh_expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revocation_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
